@@ -1,0 +1,6 @@
+{
+  "name": "ParkToll — Parking Lot & Toll Plaza Pricing System",
+  "description": "Object-Oriented Programming (OOP) Java architecture and interactive dashboard for smart parking lot management, automated toll plaza simulation, and live OOP inspection.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

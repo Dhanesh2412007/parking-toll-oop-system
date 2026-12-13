@@ -1,0 +1,1928 @@
+---
+title: "ParkToll — Java OOP Architecture & Source Code (INR)"
+subtitle: "Abstraction, Inheritance, Polymorphism, Encapsulation, Composition & Custom Exceptions"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    theme: cosmo
+---
+
+# ParkToll Java OOP Architecture Overview
+
+This R Markdown document contains the complete, runnable Java Object-Oriented Programming (OOP) backend source code for **ParkToll (Smart Parking Lot & Toll Plaza Pricing System)** denominated in **Indian Rupees (₹ / INR)**.
+
+## Core Encapsulation Highlights
+
+- **`FASTagWallet.java`**: Protects prepaid `private double balance`, `private final String tagId`, `private boolean active`, and `private final List<String> statementEntries`. All credits and debits flow through validated `recharge()` and `deductToll()` methods, raw tag IDs are masked via `getMaskedTagId()`, and statement reads return `Collections.unmodifiableList()`.
+- **`TariffPolicy.java`**: Encapsulates all INR parking & toll rate tables behind private `EnumMap` fields with strict bounded setters (`setParkingBaseRate`, `setTollBaseRate`, `setFastTagDiscountPercent`, `setPeakSurgeMultiplier`) and unmodifiable map views.
+- **`ParkingSlot.java`**: Guards `private boolean occupied`, `private boolean maintenanceMode`, and `private Vehicle assignedVehicle` with synchronized invariants preventing double occupancy, EV bay misuse, locking occupied bays, or parking in maintenance-locked bays.
+- **`Ticket.java`**: Enforces one-time immutable settlement via `settle()` so settled fees and exit timestamps cannot be tampered with.
+
+
+# 1. Models Package (`com.parktoll.models`) — Abstraction, Inheritance & Encapsulation
+
+## `backend/src/main/java/com/parktoll/models/VehicleType.java`
+
+```{java eval=FALSE}
+package com.parktoll.models;
+
+/**
+ * Enum representing supported vehicle classifications in the ParkToll system.
+ */
+public enum VehicleType {
+    BIKE("Bike"),
+    CAR("Car"),
+    TRUCK("Truck"),
+    EV("Electric Vehicle");
+
+    private final String displayName;
+
+    VehicleType(String displayName) {
+        this.displayName = displayName;
+    }
+
+    public String getDisplayName() {
+        return displayName;
+    }
+
+    public static VehicleType fromString(String value) {
+        if (value == null || value.isBlank()) {
+            return null;
+        }
+        String normalized = value.trim().toUpperCase();
+        for (VehicleType type : values()) {
+            if (type.name().equals(normalized) || type.displayName.equalsIgnoreCase(normalized)) {
+                return type;
+            }
+        }
+        return null;
+    }
+}
+```
+
+## `backend/src/main/java/com/parktoll/models/Vehicle.java`
+
+```{java eval=FALSE}
+package com.parktoll.models;
+
+import com.parktoll.exceptions.InvalidVehicleException;
+import java.time.Instant;
+import java.util.regex.Pattern;
+
+/**
+ * OOP Pillar: ABSTRACTION & ENCAPSULATION.
+ * Abstract base class for all vehicles entering the Parking Lot or Toll Plaza.
+ * Concrete subclasses (Bike, Car, Truck, EV) must implement getBaseRate() and getSpecificAttributeSummary().
+ */
+public abstract class Vehicle {
+    private static final Pattern PLATE_PATTERN = Pattern.compile("^[A-Z0-9 -]{3,16}$");
+
+    private final String licensePlate;
+    private final Instant entryTime;
+    private final VehicleType vehicleType;
+
+    protected Vehicle(String licensePlate, VehicleType vehicleType) {
+        if (licensePlate == null || licensePlate.isBlank()) {
+            throw new InvalidVehicleException("License plate cannot be empty.");
+        }
+        String sanitized = licensePlate.trim().replaceAll("\\s+", " ").toUpperCase();
+        if (!PLATE_PATTERN.matcher(sanitized).matches()) {
+            throw new InvalidVehicleException(
+                "Invalid vehicle number format '" + licensePlate + "'. Use 3-16 alphanumeric characters, spaces, or hyphens."
+            );
+        }
+        if (vehicleType == null) {
+            throw new InvalidVehicleException("Vehicle type must be specified.");
+        }
+        this.licensePlate = sanitized;
+        this.vehicleType = vehicleType;
+        this.entryTime = Instant.now();
+    }
+
+    /**
+     * Abstract contract enforced on every concrete Vehicle subclass.
+     * Returns the base hourly parking rate in Indian Rupees (INR).
+     */
+    public abstract double getBaseRate();
+
+    /**
+     * Abstract contract returning the base toll tariff in Indian Rupees (INR).
+     */
+    public abstract double getBaseTollRate();
+
+    /**
+     * Polymorphic hook for subclass-specific attribute metadata.
+     */
+    public abstract String getSpecificAttributeSummary();
+
+    public String getLicensePlate() {
+        return licensePlate;
+    }
+
+    public Instant getEntryTime() {
+        return entryTime;
+    }
+
+    public VehicleType getVehicleType() {
+        return vehicleType;
+    }
+
+    public String getJavaClassName() {
+        return this.getClass().getSimpleName();
+    }
+}
+```
+
+## `backend/src/main/java/com/parktoll/models/Bike.java`
+
+```{java eval=FALSE}
+package com.parktoll.models;
+
+import com.parktoll.exceptions.InvalidVehicleException;
+
+/**
+ * OOP Pillar: INHERITANCE & POLYMORPHISM.
+ * Concrete Vehicle subclass for two-wheeled motorcycles and scooters.
+ */
+public class Bike extends Vehicle {
+    private final int engineCc;
+
+    public Bike(String licensePlate, int engineCc) {
+        super(licensePlate, VehicleType.BIKE);
+        if (engineCc < 50 || engineCc > 2500) {
+            throw new InvalidVehicleException("Bike engine displacement must be between 50cc and 2500cc.");
+        }
+        this.engineCc = engineCc;
+    }
+
+    public Bike(String licensePlate) {
+        this(licensePlate, 150);
+    }
+
+    @Override
+    public double getBaseRate() {
+        return 20.00; // ₹20.00/hr base parking rate
+    }
+
+    @Override
+    public double getBaseTollRate() {
+        return 25.00; // ₹25.00 base toll tariff
+    }
+
+    public int getEngineCc() {
+        return engineCc;
+    }
+
+    @Override
+    public String getSpecificAttributeSummary() {
+        return engineCc + "cc Two-Wheeler";
+    }
+}
+```
+
+## `backend/src/main/java/com/parktoll/models/Car.java`
+
+```{java eval=FALSE}
+package com.parktoll.models;
+
+import com.parktoll.exceptions.InvalidVehicleException;
+
+/**
+ * OOP Pillar: INHERITANCE & POLYMORPHISM.
+ * Concrete Vehicle subclass for standard passenger cars and SUVs.
+ */
+public class Car extends Vehicle {
+    private final int seatCount;
+
+    public Car(String licensePlate, int seatCount) {
+        super(licensePlate, VehicleType.CAR);
+        if (seatCount < 2 || seatCount > 9) {
+            throw new InvalidVehicleException("Car seat count must be between 2 and 9.");
+        }
+        this.seatCount = seatCount;
+    }
+
+    public Car(String licensePlate) {
+        this(licensePlate, 5);
+    }
+
+    @Override
+    public double getBaseRate() {
+        return 50.00; // ₹50.00/hr base parking rate
+    }
+
+    @Override
+    public double getBaseTollRate() {
+        return 85.00; // ₹85.00 base toll tariff
+    }
+
+    public int getSeatCount() {
+        return seatCount;
+    }
+
+    @Override
+    public String getSpecificAttributeSummary() {
+        return seatCount + "-Seat Passenger Car";
+    }
+}
+```
+
+## `backend/src/main/java/com/parktoll/models/Truck.java`
+
+```{java eval=FALSE}
+package com.parktoll.models;
+
+import com.parktoll.exceptions.InvalidVehicleException;
+
+/**
+ * OOP Pillar: INHERITANCE & POLYMORPHISM.
+ * Concrete Vehicle subclass for heavy commercial trucks with axle count tracking.
+ */
+public class Truck extends Vehicle {
+    private final int axleCount;
+
+    public Truck(String licensePlate, int axleCount) {
+        super(licensePlate, VehicleType.TRUCK);
+        if (axleCount < 2 || axleCount > 8) {
+            throw new InvalidVehicleException("Truck axle count must be between 2 and 8.");
+        }
+        this.axleCount = axleCount;
+    }
+
+    public Truck(String licensePlate) {
+        this(licensePlate, 4);
+    }
+
+    @Override
+    public double getBaseRate() {
+        return 100.00; // ₹100.00/hr base parking rate
+    }
+
+    @Override
+    public double getBaseTollRate() {
+        return 160.00; // ₹160.00 base toll tariff before axle multiplier
+    }
+
+    public int getAxleCount() {
+        return axleCount;
+    }
+
+    @Override
+    public String getSpecificAttributeSummary() {
+        return axleCount + "-Axle Commercial Truck";
+    }
+}
+```
+
+## `backend/src/main/java/com/parktoll/models/EV.java`
+
+```{java eval=FALSE}
+package com.parktoll.models;
+
+import com.parktoll.exceptions.InvalidVehicleException;
+
+/**
+ * OOP Pillar: INHERITANCE & POLYMORPHISM.
+ * Concrete Vehicle subclass for Electric Vehicles with battery capacity and charging preferences.
+ */
+public class EV extends Vehicle {
+    private final double batteryCapacity; // in kWh
+    private final boolean requiresCharging;
+
+    public EV(String licensePlate, double batteryCapacity, boolean requiresCharging) {
+        super(licensePlate, VehicleType.EV);
+        if (batteryCapacity < 15.0 || batteryCapacity > 250.0) {
+            throw new InvalidVehicleException("EV battery capacity must be between 15 kWh and 250 kWh.");
+        }
+        this.batteryCapacity = batteryCapacity;
+        this.requiresCharging = requiresCharging;
+    }
+
+    public EV(String licensePlate) {
+        this(licensePlate, 75.0, true);
+    }
+
+    @Override
+    public double getBaseRate() {
+        return 40.00; // ₹40.00/hr eco-discounted parking base rate
+    }
+
+    @Override
+    public double getBaseTollRate() {
+        return 65.00; // ₹65.00 green corridor base toll tariff
+    }
+
+    public double getBatteryCapacity() {
+        return batteryCapacity;
+    }
+
+    public boolean isRequiresCharging() {
+        return requiresCharging;
+    }
+
+    @Override
+    public String getSpecificAttributeSummary() {
+        return String.format("%.0f kWh EV (%s)", batteryCapacity, requiresCharging ? "Fast Charging" : "Standard Bay");
+    }
+}
+```
+
+## `backend/src/main/java/com/parktoll/models/ParkingSlot.java`
+
+```{java eval=FALSE}
+package com.parktoll.models;
+
+import com.parktoll.exceptions.InvalidVehicleException;
+import com.parktoll.exceptions.ParkingFullException;
+
+/**
+ * OOP Pillar: ENCAPSULATION.
+ * Manages an individual parking bay with private fields, defensive getters/setters,
+ * maintenance lock invariants, and state validation preventing double-occupancy
+ * or EV bay mismatches.
+ */
+public class ParkingSlot {
+    private final String slotId;
+    private final int slotNumber;
+    private final boolean evChargingEnabled;
+    private boolean occupied;
+    private boolean maintenanceMode;
+    private Vehicle assignedVehicle;
+
+    public ParkingSlot(String slotId, int slotNumber, boolean evChargingEnabled) {
+        if (slotId == null || slotId.isBlank()) {
+            throw new IllegalArgumentException("Slot ID cannot be null or blank.");
+        }
+        if (slotNumber <= 0) {
+            throw new IllegalArgumentException("Slot number must be positive.");
+        }
+        this.slotId = slotId;
+        this.slotNumber = slotNumber;
+        this.evChargingEnabled = evChargingEnabled;
+        this.occupied = false;
+        this.maintenanceMode = false;
+        this.assignedVehicle = null;
+    }
+
+    public synchronized void assignVehicle(Vehicle vehicle) {
+        if (vehicle == null) {
+            throw new InvalidVehicleException("Cannot assign a null vehicle to slot " + slotId);
+        }
+        if (this.maintenanceMode) {
+            throw new ParkingFullException("Slot " + slotId + " is locked for maintenance and cannot accept vehicles.");
+        }
+        if (this.occupied) {
+            throw new ParkingFullException("Slot " + slotId + " is already occupied by " + assignedVehicle.getLicensePlate());
+        }
+        if (this.evChargingEnabled && !(vehicle instanceof EV)) {
+            throw new InvalidVehicleException("Slot " + slotId + " is reserved exclusively for Electric Vehicles (EV).");
+        }
+        this.assignedVehicle = vehicle;
+        this.occupied = true;
+    }
+
+    public synchronized Vehicle releaseVehicle() {
+        Vehicle leaving = this.assignedVehicle;
+        this.assignedVehicle = null;
+        this.occupied = false;
+        return leaving;
+    }
+
+    public synchronized void setMaintenanceMode(boolean enabled) {
+        if (enabled && this.occupied) {
+            throw new InvalidVehicleException(
+                    "Cannot lock bay " + slotId + " for maintenance while " + assignedVehicle.getLicensePlate() + " is parked."
+            );
+        }
+        this.maintenanceMode = enabled;
+    }
+
+    public String getSlotId() {
+        return slotId;
+    }
+
+    public int getSlotNumber() {
+        return slotNumber;
+    }
+
+    public boolean isEvChargingEnabled() {
+        return evChargingEnabled;
+    }
+
+    public synchronized boolean isOccupied() {
+        return occupied;
+    }
+
+    public synchronized boolean isMaintenanceMode() {
+        return maintenanceMode;
+    }
+
+    public synchronized Vehicle getAssignedVehicle() {
+        return assignedVehicle;
+    }
+}
+```
+
+## `backend/src/main/java/com/parktoll/models/Ticket.java`
+
+```{java eval=FALSE}
+package com.parktoll.models;
+
+import java.time.Instant;
+import java.util.UUID;
+
+/**
+ * OOP Pillar: ENCAPSULATION.
+ * Represents an active or settled parking session ticket with validated state transitions.
+ */
+public class Ticket {
+    private final String ticketId;
+    private final String slotId;
+    private final Vehicle vehicle;
+    private final Instant entryTime;
+    private final boolean peakHourEntry;
+    private Instant exitTime;
+    private long billedMinutes;
+    private double totalFee;
+    private String pricingStrategyUsed;
+    private boolean settled;
+
+    public Ticket(String slotId, Vehicle vehicle, boolean peakHourEntry) {
+        if (slotId == null || slotId.isBlank()) {
+            throw new IllegalArgumentException("Slot ID is required to issue a ticket.");
+        }
+        if (vehicle == null) {
+            throw new IllegalArgumentException("Vehicle is required to issue a ticket.");
+        }
+        this.ticketId = "TKT-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
+        this.slotId = slotId;
+        this.vehicle = vehicle;
+        this.entryTime = vehicle.getEntryTime();
+        this.peakHourEntry = peakHourEntry;
+        this.settled = false;
+    }
+
+    public void settle(long billedMinutes, double totalFee, String pricingStrategyUsed) {
+        if (this.settled) {
+            throw new IllegalStateException("Ticket " + ticketId + " has already been settled.");
+        }
+        if (billedMinutes < 1) {
+            throw new IllegalArgumentException("Billed duration must be at least 1 minute.");
+        }
+        if (totalFee < 0) {
+            throw new IllegalArgumentException("Total fee cannot be negative.");
+        }
+        this.exitTime = Instant.now();
+        this.billedMinutes = billedMinutes;
+        this.totalFee = Math.round(totalFee * 100.0) / 100.0;
+        this.pricingStrategyUsed = pricingStrategyUsed;
+        this.settled = true;
+    }
+
+    public String getTicketId() {
+        return ticketId;
+    }
+
+    public String getSlotId() {
+        return slotId;
+    }
+
+    public Vehicle getVehicle() {
+        return vehicle;
+    }
+
+    public Instant getEntryTime() {
+        return entryTime;
+    }
+
+    public boolean isPeakHourEntry() {
+        return peakHourEntry;
+    }
+
+    public Instant getExitTime() {
+        return exitTime;
+    }
+
+    public long getBilledMinutes() {
+        return billedMinutes;
+    }
+
+    public double getTotalFee() {
+        return totalFee;
+    }
+
+    public String getPricingStrategyUsed() {
+        return pricingStrategyUsed;
+    }
+
+    public boolean isSettled() {
+        return settled;
+    }
+}
+```
+
+## `backend/src/main/java/com/parktoll/models/FASTagWallet.java`
+
+```{java eval=FALSE}
+package com.parktoll.models;
+
+import com.parktoll.exceptions.InvalidVehicleException;
+
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.UUID;
+
+/**
+ * OOP Pillar: ENCAPSULATION.
+ * Protects prepaid FASTag wallet state (balance, tagId, active status, and audit ledger)
+ * behind private fields. All mutations must pass through validated domain methods
+ * (recharge, deductToll, setActive) and callers only ever receive defensive copies.
+ */
+public class FASTagWallet {
+    public static final double MIN_RECHARGE_INR = 50.0;
+    public static final double MAX_RECHARGE_INR = 50000.0;
+
+    private final String tagId;
+    private final String licensePlate;
+    private double balance;
+    private boolean active;
+    private final Instant createdAt;
+    private final List<String> statementEntries;
+
+    public FASTagWallet(String licensePlate, double initialBalance) {
+        if (licensePlate == null || licensePlate.isBlank()) {
+            throw new InvalidVehicleException("Vehicle registration number is required to create a FASTag wallet.");
+        }
+        String normalized = licensePlate.trim().replaceAll("\\s+", " ").toUpperCase();
+        if (!normalized.matches("^[A-Z0-9 -]{3,16}$")) {
+            throw new InvalidVehicleException("Invalid vehicle number '" + licensePlate + "' for FASTag wallet.");
+        }
+        if (initialBalance < 0 || initialBalance > MAX_RECHARGE_INR) {
+            throw new InvalidVehicleException("Initial FASTag balance must be between ₹0 and ₹50,000.");
+        }
+        this.tagId = "FTAG-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
+        this.licensePlate = normalized;
+        this.balance = round2(initialBalance);
+        this.active = true;
+        this.createdAt = Instant.now();
+        this.statementEntries = new ArrayList<>();
+        this.statementEntries.add("OPENED | Initial Balance ₹" + String.format("%.2f", this.balance));
+    }
+
+    public synchronized void recharge(double amount) {
+        if (!active) {
+            throw new InvalidVehicleException("FASTag wallet for " + licensePlate + " is frozen. Unfreeze it before recharging.");
+        }
+        if (Double.isNaN(amount) || amount < MIN_RECHARGE_INR || amount > MAX_RECHARGE_INR) {
+            throw new InvalidVehicleException("FASTag recharge amount must be between ₹50 and ₹50,000.");
+        }
+        this.balance = round2(this.balance + amount);
+        this.statementEntries.add("CREDIT +₹" + String.format("%.2f", amount) + " | Bal ₹" + String.format("%.2f", this.balance));
+    }
+
+    public synchronized void deductToll(double tollAmount, String transactionId) {
+        if (!active) {
+            throw new InvalidVehicleException("FASTag wallet for " + licensePlate + " is frozen. Unfreeze it or switch off FASTag to pay manually.");
+        }
+        if (Double.isNaN(tollAmount) || tollAmount < 0) {
+            throw new InvalidVehicleException("Toll deduction amount cannot be negative.");
+        }
+        if (this.balance < tollAmount) {
+            throw new InvalidVehicleException(
+                    String.format("Insufficient FASTag balance for %s (Available: ₹%.2f, Required: ₹%.2f). Recharge wallet before passing.",
+                            licensePlate, this.balance, tollAmount)
+            );
+        }
+        this.balance = round2(this.balance - tollAmount);
+        this.statementEntries.add("DEBIT -₹" + String.format("%.2f", tollAmount) + " (" + transactionId + ") | Bal ₹" + String.format("%.2f", this.balance));
+    }
+
+    public synchronized void setActive(boolean active) {
+        this.active = active;
+        this.statementEntries.add(active ? "STATUS | Wallet Unfrozen" : "STATUS | Wallet Frozen");
+    }
+
+    public String getMaskedTagId() {
+        return tagId.substring(0, 5) + "XXXX" + tagId.substring(tagId.length() - 4);
+    }
+
+    public String getLicensePlate() {
+        return licensePlate;
+    }
+
+    public synchronized double getBalance() {
+        return balance;
+    }
+
+    public synchronized boolean isActive() {
+        return active;
+    }
+
+    public Instant getCreatedAt() {
+        return createdAt;
+    }
+
+    /** Returns an unmodifiable defensive copy so external callers cannot mutate internal ledger state. */
+    public synchronized List<String> getStatementEntries() {
+        return Collections.unmodifiableList(new ArrayList<>(statementEntries));
+    }
+
+    private static double round2(double value) {
+        return Math.round(value * 100.0) / 100.0;
+    }
+}
+```
+
+## `backend/src/main/java/com/parktoll/models/TariffPolicy.java`
+
+```{java eval=FALSE}
+package com.parktoll.models;
+
+import com.parktoll.exceptions.InvalidVehicleException;
+
+import java.util.Collections;
+import java.util.EnumMap;
+import java.util.Map;
+
+/**
+ * OOP Pillar: ENCAPSULATION.
+ * Encapsulates all INR parking & toll tariff rules with private rate tables,
+ * bounded validation setters, and unmodifiable map getters.
+ */
+public class TariffPolicy {
+    private String facilityName;
+    private String plazaName;
+    private final Map<VehicleType, Double> parkingBaseRates;
+    private final Map<VehicleType, Double> tollBaseRates;
+    private double evChargingRatePerHour;
+    private double extraAxleSurcharge;
+    private double fastTagDiscountPercent;
+    private double peakSurgeMultiplier;
+
+    public TariffPolicy() {
+        this.facilityName = "ParkToll Smart Parking Facility";
+        this.plazaName = "Metro Express Plaza — Gate A";
+        this.parkingBaseRates = new EnumMap<>(VehicleType.class);
+        this.parkingBaseRates.put(VehicleType.BIKE, 20.0);
+        this.parkingBaseRates.put(VehicleType.CAR, 50.0);
+        this.parkingBaseRates.put(VehicleType.TRUCK, 100.0);
+        this.parkingBaseRates.put(VehicleType.EV, 40.0);
+
+        this.tollBaseRates = new EnumMap<>(VehicleType.class);
+        this.tollBaseRates.put(VehicleType.BIKE, 25.0);
+        this.tollBaseRates.put(VehicleType.CAR, 85.0);
+        this.tollBaseRates.put(VehicleType.TRUCK, 160.0);
+        this.tollBaseRates.put(VehicleType.EV, 65.0);
+
+        this.evChargingRatePerHour = 30.0;
+        this.extraAxleSurcharge = 50.0;
+        this.fastTagDiscountPercent = 10.0;
+        this.peakSurgeMultiplier = 1.5;
+    }
+
+    public synchronized void setFacilityName(String facilityName) {
+        if (facilityName == null || facilityName.isBlank() || facilityName.trim().length() > 80) {
+            throw new InvalidVehicleException("Facility name must be between 1 and 80 characters.");
+        }
+        this.facilityName = facilityName.trim();
+    }
+
+    public synchronized void setPlazaName(String plazaName) {
+        if (plazaName == null || plazaName.isBlank() || plazaName.trim().length() > 80) {
+            throw new InvalidVehicleException("Toll plaza name must be between 1 and 80 characters.");
+        }
+        this.plazaName = plazaName.trim();
+    }
+
+    public synchronized void setParkingBaseRate(VehicleType type, double rate) {
+        if (type == null || Double.isNaN(rate) || rate <= 0 || rate > 10000) {
+            throw new InvalidVehicleException("Parking base rate must be between ₹1 and ₹10,000.");
+        }
+        this.parkingBaseRates.put(type, round2(rate));
+    }
+
+    public synchronized void setTollBaseRate(VehicleType type, double rate) {
+        if (type == null || Double.isNaN(rate) || rate <= 0 || rate > 10000) {
+            throw new InvalidVehicleException("Toll base rate must be between ₹1 and ₹10,000.");
+        }
+        this.tollBaseRates.put(type, round2(rate));
+    }
+
+    public synchronized void setEvChargingRatePerHour(double rate) {
+        if (Double.isNaN(rate) || rate < 0 || rate > 5000) {
+            throw new InvalidVehicleException("EV charging surcharge must be between ₹0 and ₹5,000/hr.");
+        }
+        this.evChargingRatePerHour = round2(rate);
+    }
+
+    public synchronized void setExtraAxleSurcharge(double rate) {
+        if (Double.isNaN(rate) || rate < 0 || rate > 5000) {
+            throw new InvalidVehicleException("Extra axle surcharge must be between ₹0 and ₹5,000.");
+        }
+        this.extraAxleSurcharge = round2(rate);
+    }
+
+    public synchronized void setFastTagDiscountPercent(double percent) {
+        if (Double.isNaN(percent) || percent < 0 || percent > 50) {
+            throw new InvalidVehicleException("FASTag discount percentage must be between 0% and 50%.");
+        }
+        this.fastTagDiscountPercent = round2(percent);
+    }
+
+    public synchronized void setPeakSurgeMultiplier(double multiplier) {
+        if (Double.isNaN(multiplier) || multiplier < 1.0 || multiplier > 3.0) {
+            throw new InvalidVehicleException("Peak surge multiplier must be between 1.0x and 3.0x.");
+        }
+        this.peakSurgeMultiplier = round2(multiplier);
+    }
+
+    public synchronized String getFacilityName() { return facilityName; }
+    public synchronized String getPlazaName() { return plazaName; }
+    public synchronized double getParkingBaseRate(VehicleType type) { return parkingBaseRates.get(type); }
+    public synchronized double getTollBaseRate(VehicleType type) { return tollBaseRates.get(type); }
+    public synchronized double getEvChargingRatePerHour() { return evChargingRatePerHour; }
+    public synchronized double getExtraAxleSurcharge() { return extraAxleSurcharge; }
+    public synchronized double getFastTagDiscountPercent() { return fastTagDiscountPercent; }
+    public synchronized double getPeakSurgeMultiplier() { return peakSurgeMultiplier; }
+
+    /** Defensive unmodifiable views preventing external map corruption. */
+    public synchronized Map<VehicleType, Double> getParkingBaseRatesView() {
+        return Collections.unmodifiableMap(new EnumMap<>(parkingBaseRates));
+    }
+
+    public synchronized Map<VehicleType, Double> getTollBaseRatesView() {
+        return Collections.unmodifiableMap(new EnumMap<>(tollBaseRates));
+    }
+
+    private static double round2(double value) {
+        return Math.round(value * 100.0) / 100.0;
+    }
+}
+```
+
+## `backend/src/main/java/com/parktoll/models/TransactionRecord.java`
+
+```{java eval=FALSE}
+package com.parktoll.models;
+
+import java.time.Instant;
+import java.util.UUID;
+
+/**
+ * Immutable audit record logged by TransactionLogger for both Parking exits and Toll passes.
+ */
+public class TransactionRecord {
+    private final String transactionId;
+    private final String category; // "PARKING" or "TOLL"
+    private final String licensePlate;
+    private final String vehicleClass;
+    private final String vehicleDetails;
+    private final String strategyApplied;
+    private final double baseAmount;
+    private final double surchargeAmount;
+    private final double discountAmount;
+    private final double surgeMultiplier;
+    private final double totalFee;
+    private final boolean fastTagApplied;
+    private final Instant timestamp;
+
+    public TransactionRecord(
+        String category,
+        String licensePlate,
+        String vehicleClass,
+        String vehicleDetails,
+        String strategyApplied,
+        double baseAmount,
+        double surchargeAmount,
+        double discountAmount,
+        double surgeMultiplier,
+        double totalFee,
+        boolean fastTagApplied
+    ) {
+        this.transactionId = (category.equals("TOLL") ? "TOL-" : "PRK-")
+            + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
+        this.category = category;
+        this.licensePlate = licensePlate;
+        this.vehicleClass = vehicleClass;
+        this.vehicleDetails = vehicleDetails;
+        this.strategyApplied = strategyApplied;
+        this.baseAmount = round(baseAmount);
+        this.surchargeAmount = round(surchargeAmount);
+        this.discountAmount = round(discountAmount);
+        this.surgeMultiplier = surgeMultiplier;
+        this.totalFee = round(totalFee);
+        this.fastTagApplied = fastTagApplied;
+        this.timestamp = Instant.now();
+    }
+
+    private static double round(double value) {
+        return Math.round(value * 100.0) / 100.0;
+    }
+
+    public String getTransactionId() { return transactionId; }
+    public String getCategory() { return category; }
+    public String getLicensePlate() { return licensePlate; }
+    public String getVehicleClass() { return vehicleClass; }
+    public String getVehicleDetails() { return vehicleDetails; }
+    public String getStrategyApplied() { return strategyApplied; }
+    public double getBaseAmount() { return baseAmount; }
+    public double getSurchargeAmount() { return surchargeAmount; }
+    public double getDiscountAmount() { return discountAmount; }
+    public double getSurgeMultiplier() { return surgeMultiplier; }
+    public double getTotalFee() { return totalFee; }
+    public boolean isFastTagApplied() { return fastTagApplied; }
+    public Instant getTimestamp() { return timestamp; }
+}
+```
+
+
+# 2. Strategies Package (`com.parktoll.strategies`) — Polymorphism & Strategy Pattern
+
+## `backend/src/main/java/com/parktoll/strategies/PricingStrategy.java`
+
+```{java eval=FALSE}
+package com.parktoll.strategies;
+
+import com.parktoll.models.Vehicle;
+
+/**
+ * OOP Pillar: POLYMORPHISM & STRATEGY PATTERN.
+ * Common pricing interface allowing ParkingLot and TollBooth to swap pricing algorithms
+ * dynamically at runtime without changing client code.
+ */
+public interface PricingStrategy {
+
+    /**
+     * Calculates the total fee for a given vehicle, duration, and peak-hour state.
+     *
+     * @param vehicle           Concrete Vehicle subclass (Bike, Car, Truck, EV)
+     * @param durationInMinutes Parking duration in minutes (0 for express toll pass)
+     * @param isPeakHour        Whether peak-hour demand pricing is active
+     * @return Final calculated fee in Indian Rupees (INR)
+     */
+    double calculateFee(Vehicle vehicle, long durationInMinutes, boolean isPeakHour);
+
+    /**
+     * Returns the simple Java class name / readable label of the active strategy.
+     */
+    String getStrategyName();
+}
+```
+
+## `backend/src/main/java/com/parktoll/strategies/HourlyParkingStrategy.java`
+
+```{java eval=FALSE}
+package com.parktoll.strategies;
+
+import com.parktoll.models.EV;
+import com.parktoll.models.Vehicle;
+
+/**
+ * OOP Pillar: POLYMORPHISM (Strategy Implementation).
+ * Tiered hourly parking pricing:
+ * - First 2 hours billed at 100% of Vehicle#getBaseRate()
+ * - Hours 3 to 5 billed at 85% tiered rate
+ * - Hours 6+ billed at 70% long-stay rate
+ * - Optional EV Level-2 / DC fast-charging surcharge (₹30.00/hr) when EV#isRequiresCharging() is true.
+ */
+public class HourlyParkingStrategy implements PricingStrategy {
+    public static final double EV_CHARGING_SURCHARGE_PER_HOUR = 30.00;
+
+    @Override
+    public double calculateFee(Vehicle vehicle, long durationInMinutes, boolean isPeakHour) {
+        long billedHours = Math.max(1L, (long) Math.ceil(durationInMinutes / 60.0));
+        double baseRate = vehicle.getBaseRate();
+
+        double tieredSubtotal = 0.0;
+        for (long hour = 1; hour <= billedHours; hour++) {
+            if (hour <= 2) {
+                tieredSubtotal += baseRate;
+            } else if (hour <= 5) {
+                tieredSubtotal += baseRate * 0.85;
+            } else {
+                tieredSubtotal += baseRate * 0.70;
+            }
+        }
+
+        double evSurcharge = calculateEvChargingSurcharge(vehicle, billedHours);
+        return Math.round((tieredSubtotal + evSurcharge) * 100.0) / 100.0;
+    }
+
+    public double calculateEvChargingSurcharge(Vehicle vehicle, long billedHours) {
+        if (vehicle instanceof EV ev && ev.isRequiresCharging()) {
+            return Math.round(billedHours * EV_CHARGING_SURCHARGE_PER_HOUR * 100.0) / 100.0;
+        }
+        return 0.0;
+    }
+
+    @Override
+    public String getStrategyName() {
+        return "HourlyParkingStrategy";
+    }
+}
+```
+
+## `backend/src/main/java/com/parktoll/strategies/TollPlazaFlatStrategy.java`
+
+```{java eval=FALSE}
+package com.parktoll.strategies;
+
+import com.parktoll.models.Truck;
+import com.parktoll.models.Vehicle;
+
+/**
+ * OOP Pillar: POLYMORPHISM (Strategy Implementation).
+ * Express Toll Plaza flat tariff calculator:
+ * - Starts from Vehicle#getBaseTollRate()
+ * - Adds ₹50.00 per extra axle above 2 axles for Truck instances
+ * - Applies a 10% RFID / FASTag electronic pass discount when enabled
+ */
+public class TollPlazaFlatStrategy implements PricingStrategy {
+    public static final double EXTRA_AXLE_SURCHARGE = 50.00;
+    public static final double FASTAG_DISCOUNT_RATE = 0.10;
+
+    private final boolean fastTagEnabled;
+
+    public TollPlazaFlatStrategy(boolean fastTagEnabled) {
+        this.fastTagEnabled = fastTagEnabled;
+    }
+
+    @Override
+    public double calculateFee(Vehicle vehicle, long durationInMinutes, boolean isPeakHour) {
+        double baseToll = vehicle.getBaseTollRate();
+        double axleSurcharge = calculateAxleSurcharge(vehicle);
+        double grossToll = baseToll + axleSurcharge;
+        double discount = fastTagEnabled ? grossToll * FASTAG_DISCOUNT_RATE : 0.0;
+        return Math.round((grossToll - discount) * 100.0) / 100.0;
+    }
+
+    public double calculateAxleSurcharge(Vehicle vehicle) {
+        if (vehicle instanceof Truck truck && truck.getAxleCount() > 2) {
+            return (truck.getAxleCount() - 2) * EXTRA_AXLE_SURCHARGE;
+        }
+        return 0.0;
+    }
+
+    public boolean isFastTagEnabled() {
+        return fastTagEnabled;
+    }
+
+    @Override
+    public String getStrategyName() {
+        return "TollPlazaFlatStrategy";
+    }
+}
+```
+
+## `backend/src/main/java/com/parktoll/strategies/DynamicSurgePricingStrategy.java`
+
+```{java eval=FALSE}
+package com.parktoll.strategies;
+
+import com.parktoll.models.Vehicle;
+
+/**
+ * OOP Pillar: POLYMORPHISM & COMPOSITION (Strategy + Decorator Pattern).
+ * Wraps any base PricingStrategy and applies a 1.5x peak-hour demand surge multiplier
+ * when isPeakHour is true.
+ */
+public class DynamicSurgePricingStrategy implements PricingStrategy {
+    public static final double PEAK_SURGE_MULTIPLIER = 1.5;
+
+    private final PricingStrategy delegateStrategy;
+
+    public DynamicSurgePricingStrategy(PricingStrategy delegateStrategy) {
+        if (delegateStrategy == null) {
+            throw new IllegalArgumentException("Delegate PricingStrategy must not be null.");
+        }
+        this.delegateStrategy = delegateStrategy;
+    }
+
+    @Override
+    public double calculateFee(Vehicle vehicle, long durationInMinutes, boolean isPeakHour) {
+        double baseFee = delegateStrategy.calculateFee(vehicle, durationInMinutes, false);
+        double finalFee = isPeakHour ? baseFee * PEAK_SURGE_MULTIPLIER : baseFee;
+        return Math.round(finalFee * 100.0) / 100.0;
+    }
+
+    public PricingStrategy getDelegateStrategy() {
+        return delegateStrategy;
+    }
+
+    @Override
+    public String getStrategyName() {
+        return "DynamicSurgePricingStrategy(" + delegateStrategy.getStrategyName() + ")";
+    }
+}
+```
+
+
+# 3. Services Package (`com.parktoll.services`) — Composition & Thread-Safe Repository
+
+## `backend/src/main/java/com/parktoll/services/TransactionLogger.java`
+
+```{java eval=FALSE}
+package com.parktoll.services;
+
+import com.parktoll.models.TransactionRecord;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.stream.Collectors;
+
+/**
+ * Thread-safe in-memory audit repository backing both ParkingLot and TollBooth via Composition.
+ */
+public class TransactionLogger {
+    private final List<TransactionRecord> records = Collections.synchronizedList(new ArrayList<>());
+
+    public void log(TransactionRecord record) {
+        if (record == null) {
+            throw new IllegalArgumentException("TransactionRecord cannot be null.");
+        }
+        records.add(0, record); // Most recent first
+    }
+
+    public List<TransactionRecord> getAllRecords() {
+        synchronized (records) {
+            return new ArrayList<>(records);
+        }
+    }
+
+    public List<TransactionRecord> getRecordsByCategory(String category) {
+        synchronized (records) {
+            return records.stream()
+                .filter(r -> r.getCategory().equalsIgnoreCase(category))
+                .collect(Collectors.toList());
+        }
+    }
+
+    public double getTotalRevenueByCategory(String category) {
+        synchronized (records) {
+            double total = records.stream()
+                .filter(r -> r.getCategory().equalsIgnoreCase(category))
+                .mapToDouble(TransactionRecord::getTotalFee)
+                .sum();
+            return Math.round(total * 100.0) / 100.0;
+        }
+    }
+}
+```
+
+## `backend/src/main/java/com/parktoll/services/ParkingLot.java`
+
+```{java eval=FALSE}
+package com.parktoll.services;
+
+import com.parktoll.exceptions.InvalidVehicleException;
+import com.parktoll.exceptions.ParkingFullException;
+import com.parktoll.exceptions.TicketNotFoundException;
+import com.parktoll.models.EV;
+import com.parktoll.models.ParkingSlot;
+import com.parktoll.models.Ticket;
+import com.parktoll.models.TransactionRecord;
+import com.parktoll.models.Vehicle;
+import com.parktoll.strategies.DynamicSurgePricingStrategy;
+import com.parktoll.strategies.HourlyParkingStrategy;
+import com.parktoll.strategies.PricingStrategy;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+
+/**
+ * OOP Pillar: COMPOSITION.
+ * ParkingLot is composed of List<ParkingSlot>, a PricingStrategy, a TransactionLogger,
+ * and a thread-safe ConcurrentHashMap<String, Ticket> of active sessions.
+ */
+public class ParkingLot {
+    private final List<ParkingSlot> slots;
+    private PricingStrategy defaultPricingStrategy;
+    private final TransactionLogger transactionLogger;
+    private final Map<String, Ticket> activeTicketsBySlot = new ConcurrentHashMap<>();
+
+    public ParkingLot(int totalSlots, int evSlotCount, PricingStrategy defaultPricingStrategy, TransactionLogger transactionLogger) {
+        this.defaultPricingStrategy = defaultPricingStrategy;
+        this.transactionLogger = transactionLogger;
+
+        List<ParkingSlot> initialized = new ArrayList<>();
+        int standardCount = totalSlots - evSlotCount;
+        for (int i = 1; i <= totalSlots; i++) {
+            boolean isEv = i > standardCount;
+            String id = isEv ? String.format("EV-%02d", i - standardCount) : String.format("P-%02d", i);
+            initialized.add(new ParkingSlot(id, i, isEv));
+        }
+        this.slots = Collections.unmodifiableList(initialized);
+    }
+
+    public synchronized Ticket parkVehicle(Vehicle vehicle, boolean isPeakHour, String preferredSlotId) {
+        // Prevent duplicate license plates currently parked in the lot
+        for (Ticket active : activeTicketsBySlot.values()) {
+            if (active.getVehicle().getLicensePlate().equalsIgnoreCase(vehicle.getLicensePlate())) {
+                throw new InvalidVehicleException(
+                    "Vehicle " + vehicle.getLicensePlate() + " is already parked in slot " + active.getSlotId() + "."
+                );
+            }
+        }
+
+        ParkingSlot targetSlot = selectSlot(vehicle, preferredSlotId);
+        targetSlot.assignVehicle(vehicle);
+
+        Ticket ticket = new Ticket(targetSlot.getSlotId(), vehicle, isPeakHour);
+        activeTicketsBySlot.put(targetSlot.getSlotId(), ticket);
+        return ticket;
+    }
+
+    private ParkingSlot selectSlot(Vehicle vehicle, String preferredSlotId) {
+        if (preferredSlotId != null && !preferredSlotId.isBlank()) {
+            ParkingSlot requested = slots.stream()
+                .filter(s -> s.getSlotId().equalsIgnoreCase(preferredSlotId))
+                .findFirst()
+                .orElseThrow(() -> new TicketNotFoundException("Parking slot '" + preferredSlotId + "' does not exist."));
+            if (requested.isOccupied()) {
+                throw new ParkingFullException("Requested slot " + requested.getSlotId() + " is already occupied.");
+            }
+            if (requested.isEvChargingEnabled() && !(vehicle instanceof EV)) {
+                throw new InvalidVehicleException("Slot " + requested.getSlotId() + " is an EV Charging bay. Only EV vehicles may park here.");
+            }
+            return requested;
+        }
+
+        boolean wantsEvBay = (vehicle instanceof EV ev && ev.isRequiresCharging());
+        if (wantsEvBay) {
+            return slots.stream()
+                .filter(s -> s.isEvChargingEnabled() && !s.isOccupied())
+                .findFirst()
+                .orElseGet(() -> slots.stream()
+                    .filter(s -> !s.isEvChargingEnabled() && !s.isOccupied())
+                    .findFirst()
+                    .orElseThrow(() -> new ParkingFullException("All 12 parking slots (including EV bays) are currently occupied.")));
+        }
+
+        return slots.stream()
+            .filter(s -> !s.isEvChargingEnabled() && !s.isOccupied())
+            .findFirst()
+            .orElseThrow(() -> new ParkingFullException(
+                vehicle instanceof EV
+                    ? "All standard parking slots are occupied."
+                    : "All standard parking slots are full. Remaining bays are reserved for Electric Vehicles."
+            ));
+    }
+
+    public synchronized ExitResult exitVehicle(String slotId, Long simulatedMinutesOverride, Boolean peakHourOverride) {
+        Ticket ticket = activeTicketsBySlot.get(slotId);
+        if (ticket == null) {
+            throw new TicketNotFoundException("No active ticket found for slot '" + slotId + "'.");
+        }
+
+        ParkingSlot slot = slots.stream()
+            .filter(s -> s.getSlotId().equalsIgnoreCase(slotId))
+            .findFirst()
+            .orElseThrow(() -> new TicketNotFoundException("Slot '" + slotId + "' not found."));
+
+        Vehicle vehicle = ticket.getVehicle();
+        long elapsedMinutes = Math.max(1L, Duration.between(ticket.getEntryTime(), Instant.now()).toMinutes());
+        long durationInMinutes = (simulatedMinutesOverride != null && simulatedMinutesOverride > 0)
+            ? simulatedMinutesOverride
+            : elapsedMinutes;
+
+        boolean isPeakHour = (peakHourOverride != null) ? peakHourOverride : ticket.isPeakHourEntry();
+
+        PricingStrategy activeStrategy = isPeakHour
+            ? new DynamicSurgePricingStrategy(defaultPricingStrategy)
+            : defaultPricingStrategy;
+
+        double totalFee = activeStrategy.calculateFee(vehicle, durationInMinutes, isPeakHour);
+        long billedHours = Math.max(1L, (long) Math.ceil(durationInMinutes / 60.0));
+
+        double evSurcharge = (defaultPricingStrategy instanceof HourlyParkingStrategy hourly)
+            ? hourly.calculateEvChargingSurcharge(vehicle, billedHours)
+            : 0.0;
+        double baseBeforeSurge = defaultPricingStrategy.calculateFee(vehicle, durationInMinutes, false) - evSurcharge;
+
+        ticket.settle(durationInMinutes, totalFee, activeStrategy.getStrategyName());
+        slot.releaseVehicle();
+        activeTicketsBySlot.remove(slotId);
+
+        TransactionRecord record = new TransactionRecord(
+            "PARKING",
+            vehicle.getLicensePlate(),
+            vehicle.getJavaClassName(),
+            vehicle.getSpecificAttributeSummary(),
+            activeStrategy.getStrategyName(),
+            baseBeforeSurge,
+            evSurcharge,
+            0.0,
+            isPeakHour ? DynamicSurgePricingStrategy.PEAK_SURGE_MULTIPLIER : 1.0,
+            totalFee,
+            false
+        );
+        transactionLogger.log(record);
+
+        return new ExitResult(ticket, record, billedHours, baseBeforeSurge, evSurcharge, isPeakHour, activeStrategy.getStrategyName());
+    }
+
+    public List<ParkingSlot> getSlots() {
+        return slots;
+    }
+
+    public Map<String, Ticket> getActiveTicketsBySlot() {
+        return Collections.unmodifiableMap(activeTicketsBySlot);
+    }
+
+    public void setDefaultPricingStrategy(PricingStrategy strategy) {
+        if (strategy != null) {
+            this.defaultPricingStrategy = strategy;
+        }
+    }
+
+    public PricingStrategy getDefaultPricingStrategy() {
+        return defaultPricingStrategy;
+    }
+
+    public TransactionLogger getTransactionLogger() {
+        return transactionLogger;
+    }
+
+    public record ExitResult(
+        Ticket ticket,
+        TransactionRecord transaction,
+        long billedHours,
+        double tieredBaseAmount,
+        double evChargingSurcharge,
+        boolean peakHourApplied,
+        String strategyName
+    ) {}
+}
+```
+
+## `backend/src/main/java/com/parktoll/services/TollBooth.java`
+
+```{java eval=FALSE}
+package com.parktoll.services;
+
+import com.parktoll.models.TransactionRecord;
+import com.parktoll.models.Vehicle;
+import com.parktoll.strategies.DynamicSurgePricingStrategy;
+import com.parktoll.strategies.PricingStrategy;
+import com.parktoll.strategies.TollPlazaFlatStrategy;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/**
+ * OOP Pillar: COMPOSITION & POLYMORPHISM.
+ * TollBooth composes a PricingStrategy and TransactionLogger to process express-lane passes
+ * with optional FASTag RFID discount, Truck axle multiplier, and Peak Hour dynamic surge.
+ */
+public class TollBooth {
+    private final String plazaName;
+    private final TransactionLogger transactionLogger;
+    private final AtomicInteger totalPassesProcessed = new AtomicInteger(0);
+
+    public TollBooth(String plazaName, TransactionLogger transactionLogger) {
+        this.plazaName = plazaName;
+        this.transactionLogger = transactionLogger;
+    }
+
+    public TransactionRecord processPass(Vehicle vehicle, boolean fastTagEnabled, boolean isPeakHour) {
+        TollPlazaFlatStrategy baseTollStrategy = new TollPlazaFlatStrategy(fastTagEnabled);
+        PricingStrategy activeStrategy = isPeakHour
+            ? new DynamicSurgePricingStrategy(baseTollStrategy)
+            : baseTollStrategy;
+
+        double baseToll = vehicle.getBaseTollRate();
+        double axleSurcharge = baseTollStrategy.calculateAxleSurcharge(vehicle);
+        double grossBeforeDiscount = baseToll + axleSurcharge;
+        double discount = fastTagEnabled ? Math.round(grossBeforeDiscount * TollPlazaFlatStrategy.FASTAG_DISCOUNT_RATE * 100.0) / 100.0 : 0.0;
+        double finalFee = activeStrategy.calculateFee(vehicle, 0L, isPeakHour);
+
+        TransactionRecord record = new TransactionRecord(
+            "TOLL",
+            vehicle.getLicensePlate(),
+            vehicle.getJavaClassName(),
+            vehicle.getSpecificAttributeSummary(),
+            activeStrategy.getStrategyName(),
+            baseToll,
+            axleSurcharge,
+            discount,
+            isPeakHour ? DynamicSurgePricingStrategy.PEAK_SURGE_MULTIPLIER : 1.0,
+            finalFee,
+            fastTagEnabled
+        );
+
+        transactionLogger.log(record);
+        totalPassesProcessed.incrementAndGet();
+        return record;
+    }
+
+    public String getPlazaName() {
+        return plazaName;
+    }
+
+    public int getTotalPassesProcessed() {
+        return totalPassesProcessed.get();
+    }
+
+    public List<TransactionRecord> getTollLedger() {
+        return transactionLogger.getRecordsByCategory("TOLL");
+    }
+
+    public double getTotalTollRevenue() {
+        return transactionLogger.getTotalRevenueByCategory("TOLL");
+    }
+}
+```
+
+## `backend/src/main/java/com/parktoll/services/ParkingService.java`
+
+```{java eval=FALSE}
+package com.parktoll.services;
+
+import com.parktoll.exceptions.InvalidVehicleException;
+import com.parktoll.models.Bike;
+import com.parktoll.models.Car;
+import com.parktoll.models.EV;
+import com.parktoll.models.Ticket;
+import com.parktoll.models.TransactionRecord;
+import com.parktoll.models.Truck;
+import com.parktoll.models.Vehicle;
+import com.parktoll.models.VehicleType;
+import com.parktoll.strategies.HourlyParkingStrategy;
+import java.util.List;
+
+/**
+ * Facade service instantiating concrete Vehicle subclasses polymorphically
+ * and coordinating ParkingLot and TollBooth operations.
+ */
+public class ParkingService {
+    private final ParkingLot parkingLot;
+    private final TollBooth tollBooth;
+    private final TransactionLogger transactionLogger;
+
+    public ParkingService() {
+        this.transactionLogger = new TransactionLogger();
+        this.parkingLot = new ParkingLot(12, 4, new HourlyParkingStrategy(), transactionLogger);
+        this.tollBooth = new TollBooth("Metro Express Plaza — Gate A", transactionLogger);
+    }
+
+    /**
+     * Polymorphic factory method constructing concrete Vehicle subclasses.
+     */
+    public Vehicle createVehicle(
+        String licensePlate,
+        String vehicleTypeStr,
+        int axleCount,
+        double batteryCapacity,
+        boolean requiresCharging,
+        int engineCc,
+        int seatCount
+    ) {
+        VehicleType type = VehicleType.fromString(vehicleTypeStr);
+        if (type == null) {
+            throw new InvalidVehicleException(
+                "Unsupported vehicle type '" + vehicleTypeStr + "'. Allowed types: BIKE, CAR, TRUCK, EV."
+            );
+        }
+        return switch (type) {
+            case BIKE -> new Bike(licensePlate, engineCc > 0 ? engineCc : 150);
+            case CAR -> new Car(licensePlate, seatCount > 0 ? seatCount : 5);
+            case TRUCK -> new Truck(licensePlate, axleCount > 0 ? axleCount : 4);
+            case EV -> new EV(licensePlate, batteryCapacity > 0 ? batteryCapacity : 75.0, requiresCharging);
+        };
+    }
+
+    public Ticket enterParking(Vehicle vehicle, boolean isPeakHour, String preferredSlotId) {
+        return parkingLot.parkVehicle(vehicle, isPeakHour, preferredSlotId);
+    }
+
+    public ParkingLot.ExitResult exitParking(String slotId, Long simulatedMinutes, Boolean peakHourOverride) {
+        return parkingLot.exitVehicle(slotId, simulatedMinutes, peakHourOverride);
+    }
+
+    public TransactionRecord passTollBooth(Vehicle vehicle, boolean fastTagEnabled, boolean isPeakHour) {
+        return tollBooth.processPass(vehicle, fastTagEnabled, isPeakHour);
+    }
+
+    public ParkingLot getParkingLot() {
+        return parkingLot;
+    }
+
+    public TollBooth getTollBooth() {
+        return tollBooth;
+    }
+
+    public List<TransactionRecord> getAllTransactions() {
+        return transactionLogger.getAllRecords();
+    }
+}
+```
+
+
+# 4. Exceptions Package (`com.parktoll.exceptions`) — Custom Exceptions & Global Handler
+
+## `backend/src/main/java/com/parktoll/exceptions/ParkingFullException.java`
+
+```{java eval=FALSE}
+package com.parktoll.exceptions;
+
+/**
+ * Custom checked/runtime domain exception thrown when no compatible parking bays are available.
+ */
+public class ParkingFullException extends RuntimeException {
+    private final String errorCode = "PARKING_LOT_FULL";
+
+    public ParkingFullException(String message) {
+        super(message);
+    }
+
+    public String getErrorCode() {
+        return errorCode;
+    }
+}
+```
+
+## `backend/src/main/java/com/parktoll/exceptions/InvalidVehicleException.java`
+
+```{java eval=FALSE}
+package com.parktoll.exceptions;
+
+/**
+ * Custom domain exception thrown when vehicle input fails encapsulation or validation rules.
+ */
+public class InvalidVehicleException extends RuntimeException {
+    private final String errorCode = "INVALID_VEHICLE";
+
+    public InvalidVehicleException(String message) {
+        super(message);
+    }
+
+    public String getErrorCode() {
+        return errorCode;
+    }
+}
+```
+
+## `backend/src/main/java/com/parktoll/exceptions/TicketNotFoundException.java`
+
+```{java eval=FALSE}
+package com.parktoll.exceptions;
+
+/**
+ * Custom domain exception thrown when an exit or lookup references a non-existent ticket or empty slot.
+ */
+public class TicketNotFoundException extends RuntimeException {
+    private final String errorCode = "TICKET_NOT_FOUND";
+
+    public TicketNotFoundException(String message) {
+        super(message);
+    }
+
+    public String getErrorCode() {
+        return errorCode;
+    }
+}
+```
+
+## `backend/src/main/java/com/parktoll/exceptions/GlobalExceptionHandler.java`
+
+```{java eval=FALSE}
+package com.parktoll.exceptions;
+
+import java.time.Instant;
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+/**
+ * OOP Pillar: EXCEPTION HANDLING.
+ * Centralizes exception-to-HTTP-JSON mapping across all REST endpoints.
+ */
+public class GlobalExceptionHandler {
+
+    public record ErrorResponse(int statusCode, Map<String, Object> body) {}
+
+    public ErrorResponse handle(Throwable ex, String endpoint) {
+        int status = 500;
+        String errorCode = "INTERNAL_SERVER_ERROR";
+        String exceptionClass = ex.getClass().getSimpleName();
+
+        if (ex instanceof InvalidVehicleException ive) {
+            status = 400;
+            errorCode = ive.getErrorCode();
+        } else if (ex instanceof TicketNotFoundException tnfe) {
+            status = 404;
+            errorCode = tnfe.getErrorCode();
+        } else if (ex instanceof ParkingFullException pfe) {
+            status = 409;
+            errorCode = pfe.getErrorCode();
+        }
+
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("error", true);
+        payload.put("status", status);
+        payload.put("errorCode", errorCode);
+        payload.put("exceptionClass", exceptionClass);
+        payload.put("message", ex.getMessage());
+        payload.put("endpoint", endpoint);
+        payload.put("timestamp", Instant.now().toString());
+        return new ErrorResponse(status, payload);
+    }
+}
+```
+
+
+# 5. Controllers & Entrypoint (`com.parktoll.controllers` / `com.parktoll.Main`)
+
+## `backend/src/main/java/com/parktoll/controllers/ParkingTollController.java`
+
+```{java eval=FALSE}
+package com.parktoll.controllers;
+
+import com.parktoll.exceptions.GlobalExceptionHandler;
+import com.parktoll.models.EV;
+import com.parktoll.models.ParkingSlot;
+import com.parktoll.models.Ticket;
+import com.parktoll.models.TransactionRecord;
+import com.parktoll.models.Truck;
+import com.parktoll.models.Vehicle;
+import com.parktoll.services.ParkingLot;
+import com.parktoll.services.ParkingService;
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * REST Controller exposing Parking Lot and Toll Plaza endpoints via JDK HttpServer.
+ * Routes all thrown custom exceptions through GlobalExceptionHandler for clean JSON errors.
+ */
+public class ParkingTollController {
+    private final ParkingService parkingService;
+    private final GlobalExceptionHandler exceptionHandler;
+
+    public ParkingTollController(ParkingService parkingService, GlobalExceptionHandler exceptionHandler) {
+        this.parkingService = parkingService;
+        this.exceptionHandler = exceptionHandler;
+    }
+
+    public void registerRoutes(HttpServer server) {
+        server.createContext("/api/parking/state", this::handleParkingState);
+        server.createContext("/api/parking/enter", this::handleParkingEnter);
+        server.createContext("/api/parking/exit", this::handleParkingExit);
+        server.createContext("/api/toll/pass", this::handleTollPass);
+        server.createContext("/api/toll/ledger", this::handleTollLedger);
+        server.createContext("/", this::handleStaticFrontend);
+    }
+
+    private void handleParkingState(HttpExchange exchange) throws IOException {
+        if (handleCorsPreflight(exchange)) return;
+        try {
+            Map<String, Object> response = new LinkedHashMap<>();
+            response.put("slots", serializeSlots());
+            response.put("parkingRevenue", parkingService.getParkingLot().getTransactionLogger().getTotalRevenueByCategory("PARKING"));
+            response.put("recentParkingTransactions", serializeTransactions(
+                parkingService.getParkingLot().getTransactionLogger().getRecordsByCategory("PARKING")
+            ));
+            sendJson(exchange, 200, response);
+        } catch (Throwable ex) {
+            sendError(exchange, ex);
+        }
+    }
+
+    private void handleParkingEnter(HttpExchange exchange) throws IOException {
+        if (handleCorsPreflight(exchange)) return;
+        try {
+            Map<String, String> body = JsonUtil.parseFlatJson(readBody(exchange));
+            Vehicle vehicle = buildVehicleFromPayload(body);
+            boolean peakHour = Boolean.parseBoolean(body.getOrDefault("isPeakHour", "false"));
+            String preferredSlotId = body.get("preferredSlotId");
+
+            Ticket ticket = parkingService.enterParking(vehicle, peakHour, preferredSlotId);
+
+            Map<String, Object> response = new LinkedHashMap<>();
+            response.put("ticket", serializeTicket(ticket));
+            response.put("slots", serializeSlots());
+            response.put("oopTrace", buildEnterTrace(vehicle, ticket));
+            sendJson(exchange, 201, response);
+        } catch (Throwable ex) {
+            sendError(exchange, ex);
+        }
+    }
+
+    private void handleParkingExit(HttpExchange exchange) throws IOException {
+        if (handleCorsPreflight(exchange)) return;
+        try {
+            Map<String, String> body = JsonUtil.parseFlatJson(readBody(exchange));
+            String slotId = body.getOrDefault("slotId", "");
+            Long simulatedMinutes = body.containsKey("simulatedMinutes")
+                ? Long.parseLong(body.get("simulatedMinutes"))
+                : null;
+            Boolean peakHourOverride = body.containsKey("isPeakHour")
+                ? Boolean.parseBoolean(body.get("isPeakHour"))
+                : null;
+
+            ParkingLot.ExitResult result = parkingService.exitParking(slotId, simulatedMinutes, peakHourOverride);
+
+            Map<String, Object> receipt = new LinkedHashMap<>();
+            receipt.put("ticketId", result.ticket().getTicketId());
+            receipt.put("slotId", result.ticket().getSlotId());
+            receipt.put("licensePlate", result.ticket().getVehicle().getLicensePlate());
+            receipt.put("vehicleClass", result.ticket().getVehicle().getJavaClassName());
+            receipt.put("vehicleDetails", result.ticket().getVehicle().getSpecificAttributeSummary());
+            receipt.put("baseHourlyRate", result.ticket().getVehicle().getBaseRate());
+            receipt.put("durationMinutes", result.ticket().getBilledMinutes());
+            receipt.put("billedHours", result.billedHours());
+            receipt.put("tieredBaseAmount", result.tieredBaseAmount());
+            receipt.put("evChargingSurcharge", result.evChargingSurcharge());
+            receipt.put("peakHourApplied", result.peakHourApplied());
+            receipt.put("surgeMultiplier", result.peakHourApplied() ? 1.5 : 1.0);
+            receipt.put("pricingStrategy", result.strategyName());
+            receipt.put("totalFee", result.ticket().getTotalFee());
+
+            Map<String, Object> response = new LinkedHashMap<>();
+            response.put("receipt", receipt);
+            response.put("slots", serializeSlots());
+            response.put("parkingRevenue", parkingService.getParkingLot().getTransactionLogger().getTotalRevenueByCategory("PARKING"));
+            sendJson(exchange, 200, response);
+        } catch (Throwable ex) {
+            sendError(exchange, ex);
+        }
+    }
+
+    private void handleTollPass(HttpExchange exchange) throws IOException {
+        if (handleCorsPreflight(exchange)) return;
+        try {
+            Map<String, String> body = JsonUtil.parseFlatJson(readBody(exchange));
+            Vehicle vehicle = buildVehicleFromPayload(body);
+            boolean fastTag = Boolean.parseBoolean(body.getOrDefault("fastTagEnabled", "true"));
+            boolean peakHour = Boolean.parseBoolean(body.getOrDefault("isPeakHour", "false"));
+
+            TransactionRecord record = parkingService.passTollBooth(vehicle, fastTag, peakHour);
+
+            Map<String, Object> response = new LinkedHashMap<>();
+            response.put("transaction", serializeTransaction(record));
+            response.put("totalTollRevenue", parkingService.getTollBooth().getTotalTollRevenue());
+            response.put("totalPasses", parkingService.getTollBooth().getTotalPassesProcessed());
+            sendJson(exchange, 201, response);
+        } catch (Throwable ex) {
+            sendError(exchange, ex);
+        }
+    }
+
+    private void handleTollLedger(HttpExchange exchange) throws IOException {
+        if (handleCorsPreflight(exchange)) return;
+        try {
+            Map<String, Object> response = new LinkedHashMap<>();
+            response.put("plazaName", parkingService.getTollBooth().getPlazaName());
+            response.put("totalPasses", parkingService.getTollBooth().getTotalPassesProcessed());
+            response.put("totalTollRevenue", parkingService.getTollBooth().getTotalTollRevenue());
+            response.put("ledger", serializeTransactions(parkingService.getTollBooth().getTollLedger()));
+            sendJson(exchange, 200, response);
+        } catch (Throwable ex) {
+            sendError(exchange, ex);
+        }
+    }
+
+    private void handleStaticFrontend(HttpExchange exchange) throws IOException {
+        Path indexPath = Path.of("backend/static/index.html");
+        if (!Files.exists(indexPath)) {
+            indexPath = Path.of("static/index.html");
+        }
+        if (Files.exists(indexPath)) {
+            byte[] bytes = Files.readAllBytes(indexPath);
+            exchange.getResponseHeaders().set("Content-Type", "text/html; charset=UTF-8");
+            exchange.sendResponseHeaders(200, bytes.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(bytes);
+            }
+        } else {
+            sendJson(exchange, 200, Map.of("status", "ParkToll Java API Running", "endpoints", List.of(
+                "GET /api/parking/state",
+                "POST /api/parking/enter",
+                "POST /api/parking/exit",
+                "POST /api/toll/pass",
+                "GET /api/toll/ledger"
+            )));
+        }
+    }
+
+    private Vehicle buildVehicleFromPayload(Map<String, String> body) {
+        String plate = body.getOrDefault("licensePlate", "");
+        String type = body.getOrDefault("vehicleType", "");
+        int axles = parseIntOrDefault(body.get("axleCount"), 4);
+        double battery = parseDoubleOrDefault(body.get("batteryCapacity"), 75.0);
+        boolean charging = Boolean.parseBoolean(body.getOrDefault("requiresCharging", "true"));
+        int engineCc = parseIntOrDefault(body.get("engineCc"), 150);
+        int seats = parseIntOrDefault(body.get("seatCount"), 5);
+        return parkingService.createVehicle(plate, type, axles, battery, charging, engineCc, seats);
+    }
+
+    private List<Map<String, Object>> serializeSlots() {
+        List<Map<String, Object>> list = new ArrayList<>();
+        Map<String, Ticket> activeTickets = parkingService.getParkingLot().getActiveTicketsBySlot();
+        for (ParkingSlot slot : parkingService.getParkingLot().getSlots()) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("slotId", slot.getSlotId());
+            m.put("slotNumber", slot.getSlotNumber());
+            m.put("evChargingEnabled", slot.isEvChargingEnabled());
+            m.put("occupied", slot.isOccupied());
+            Ticket ticket = activeTickets.get(slot.getSlotId());
+            if (ticket != null) {
+                m.put("ticket", serializeTicket(ticket));
+            }
+            list.add(m);
+        }
+        return list;
+    }
+
+    private Map<String, Object> serializeTicket(Ticket ticket) {
+        Vehicle v = ticket.getVehicle();
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("ticketId", ticket.getTicketId());
+        m.put("slotId", ticket.getSlotId());
+        m.put("licensePlate", v.getLicensePlate());
+        m.put("vehicleType", v.getVehicleType().name());
+        m.put("vehicleClass", v.getJavaClassName());
+        m.put("vehicleDetails", v.getSpecificAttributeSummary());
+        m.put("baseRate", v.getBaseRate());
+        m.put("entryTime", ticket.getEntryTime().toString());
+        m.put("peakHourEntry", ticket.isPeakHourEntry());
+        if (v instanceof Truck t) m.put("axleCount", t.getAxleCount());
+        if (v instanceof EV ev) {
+            m.put("batteryCapacity", ev.getBatteryCapacity());
+            m.put("requiresCharging", ev.isRequiresCharging());
+        }
+        return m;
+    }
+
+    private List<Map<String, Object>> serializeTransactions(List<TransactionRecord> records) {
+        List<Map<String, Object>> list = new ArrayList<>();
+        for (TransactionRecord r : records) {
+            list.add(serializeTransaction(r));
+        }
+        return list;
+    }
+
+    private Map<String, Object> serializeTransaction(TransactionRecord r) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("transactionId", r.getTransactionId());
+        m.put("category", r.getCategory());
+        m.put("licensePlate", r.getLicensePlate());
+        m.put("vehicleClass", r.getVehicleClass());
+        m.put("vehicleDetails", r.getVehicleDetails());
+        m.put("strategyApplied", r.getStrategyApplied());
+        m.put("baseAmount", r.getBaseAmount());
+        m.put("surchargeAmount", r.getSurchargeAmount());
+        m.put("discountAmount", r.getDiscountAmount());
+        m.put("surgeMultiplier", r.getSurgeMultiplier());
+        m.put("totalFee", r.getTotalFee());
+        m.put("fastTagApplied", r.isFastTagApplied());
+        m.put("timestamp", r.getTimestamp().toString());
+        return m;
+    }
+
+    private Map<String, Object> buildEnterTrace(Vehicle vehicle, Ticket ticket) {
+        Map<String, Object> trace = new LinkedHashMap<>();
+        trace.put("action", "Vehicle Entry");
+        trace.put("classesTriggered", List.of("Vehicle (abstract)", vehicle.getJavaClassName(), "ParkingSlot", "Ticket", "ParkingLot"));
+        trace.put("oopPillars", List.of("Abstraction", "Inheritance", "Encapsulation", "Composition"));
+        trace.put("slotAssigned", ticket.getSlotId());
+        return trace;
+    }
+
+    private boolean handleCorsPreflight(HttpExchange exchange) throws IOException {
+        exchange.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
+        exchange.getResponseHeaders().set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+        exchange.getResponseHeaders().set("Access-Control-Allow-Headers", "Content-Type");
+        if ("OPTIONS".equalsIgnoreCase(exchange.getRequestMethod())) {
+            exchange.sendResponseHeaders(204, -1);
+            return true;
+        }
+        return false;
+    }
+
+    private String readBody(HttpExchange exchange) throws IOException {
+        return new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+    }
+
+    private void sendJson(HttpExchange exchange, int status, Object payload) throws IOException {
+        byte[] bytes = JsonUtil.toJson(payload).getBytes(StandardCharsets.UTF_8);
+        exchange.getResponseHeaders().set("Content-Type", "application/json; charset=UTF-8");
+        exchange.sendResponseHeaders(status, bytes.length);
+        try (OutputStream os = exchange.getResponseBody()) {
+            os.write(bytes);
+        }
+    }
+
+    private void sendError(HttpExchange exchange, Throwable ex) throws IOException {
+        GlobalExceptionHandler.ErrorResponse err = exceptionHandler.handle(ex, exchange.getRequestURI().getPath());
+        sendJson(exchange, err.statusCode(), err.body());
+    }
+
+    private int parseIntOrDefault(String value, int fallback) {
+        try {
+            return value == null ? fallback : Integer.parseInt(value);
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
+
+    private double parseDoubleOrDefault(String value, double fallback) {
+        try {
+            return value == null ? fallback : Double.parseDouble(value);
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
+}
+```
+
+## `backend/src/main/java/com/parktoll/Main.java`
+
+```{java eval=FALSE}
+package com.parktoll;
+
+import com.parktoll.controllers.ParkingTollController;
+import com.parktoll.exceptions.GlobalExceptionHandler;
+import com.parktoll.services.ParkingService;
+import com.sun.net.httpserver.HttpServer;
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.util.concurrent.Executors;
+
+/**
+ * Entry point for the standalone Java Parking Lot & Toll Plaza Pricing System.
+ * Boots an embedded multi-threaded HTTP server on port 8080 (or PORT env var).
+ */
+public class Main {
+    public static void main(String[] args) throws IOException {
+        int port = Integer.parseInt(System.getenv().getOrDefault("PORT", "8080"));
+        HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
+
+        ParkingService parkingService = new ParkingService();
+        GlobalExceptionHandler exceptionHandler = new GlobalExceptionHandler();
+        ParkingTollController controller = new ParkingTollController(parkingService, exceptionHandler);
+
+        controller.registerRoutes(server);
+        server.setExecutor(Executors.newFixedThreadPool(8));
+        server.start();
+
+        System.out.println("ParkToll Java OOP Server running at http://localhost:" + port);
+    }
+}
+```
+
+## `backend/pom.xml`
+
+```{xml eval=FALSE}
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <groupId>com.parktoll</groupId>
+    <artifactId>parking-toll-oop-system</artifactId>
+    <version>1.0.0</version>
+    <packaging>jar</packaging>
+
+    <name>ParkToll — Parking Lot &amp; Toll Plaza Pricing System</name>
+    <description>Java OOP architecture demonstrating Abstraction, Inheritance, Polymorphism (Strategy Pattern), Encapsulation, Composition, and Custom Exception Handling.</description>
+
+    <properties>
+        <maven.compiler.source>17</maven.compiler.source>
+        <maven.compiler.target>17</maven.compiler.target>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    </properties>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-jar-plugin</artifactId>
+                <version>3.3.0</version>
+                <configuration>
+                    <archive>
+                        <manifest>
+                            <mainClass>com.parktoll.Main</mainClass>
+                        </manifest>
+                    </archive>
+                </configuration>
+            </plugin>
+        </plugins>
+    </build>
+</project>
+```
+
